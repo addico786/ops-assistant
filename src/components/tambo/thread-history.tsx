@@ -14,9 +14,50 @@ import {
   Pencil,
   PlusIcon,
   SearchIcon,
-  Sparkles,
+  Trash2,
 } from "lucide-react";
-import React, { useMemo } from "react";
+import React, { useCallback, useMemo } from "react";
+
+const HIDDEN_THREAD_IDS_KEY = "ops-assistant.hiddenThreadIds";
+
+const MAX_PREVIEW_LENGTH = 36;
+
+/**
+ * Contextual display name for sidebar: use thread name, else first user message
+ * (truncated), else "New conversation". Matches UX where conversation titles
+ * reflect content (e.g. "Hackathon project brief", "what is your name").
+ */
+function getThreadDisplayName(thread: TamboThread): string {
+  const name = thread.name?.trim();
+  if (name) return name;
+
+  const messages = thread.messages;
+  if (messages?.length) {
+    const firstUser = messages.find((m) => m.role === "user");
+    if (firstUser?.content != null) {
+      const raw = firstUser.content;
+      let text: string;
+      if (typeof raw === "string") {
+        text = raw;
+      } else if (Array.isArray(raw)) {
+        const part = raw.find(
+          (p: { type?: string; text?: string }) => p?.type === "text" && p?.text,
+        );
+        text = (part as { text?: string })?.text ?? "";
+      } else {
+        text = "";
+      }
+      const trimmed = text.trim();
+      if (trimmed) {
+        return trimmed.length <= MAX_PREVIEW_LENGTH
+          ? trimmed
+          : `${trimmed.slice(0, MAX_PREVIEW_LENGTH)}…`;
+      }
+    }
+  }
+
+  return "New conversation";
+}
 
 /**
  * Context for sharing thread history state and functions
@@ -37,6 +78,12 @@ interface ThreadHistoryContextValue {
   position?: "left" | "right";
   updateThreadName: (newName: string, threadId?: string) => Promise<void>;
   generateThreadName: (threadId: string) => Promise<TamboThread>;
+  /** Thread IDs hidden by "Clear all" or "Delete" (persisted in localStorage) */
+  hiddenThreadIds: Set<string>;
+  /** Starts a new thread, hides current list from this browser, then refetches */
+  clearAllConversations: () => Promise<void>;
+  /** Hides one thread from the list (persisted). If it was current, starts a new thread. */
+  deleteThread: (threadId: string) => Promise<void>;
 }
 
 const ThreadHistoryContext =
@@ -78,6 +125,23 @@ const ThreadHistory = React.forwardRef<HTMLDivElement, ThreadHistoryProps>(
     const [isCollapsed, setIsCollapsed] = React.useState(defaultCollapsed);
     const [shouldFocusSearch, setShouldFocusSearch] = React.useState(false);
 
+    const [hiddenThreadIds, setHiddenThreadIds] = React.useState<Set<string>>(
+      () => new Set(),
+    );
+
+    React.useEffect(() => {
+      if (typeof window === "undefined") return;
+      try {
+        const raw = window.localStorage.getItem(HIDDEN_THREAD_IDS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as string[];
+          if (Array.isArray(parsed)) setHiddenThreadIds(new Set(parsed));
+        }
+      } catch {
+        // ignore invalid stored value
+      }
+    }, []);
+
     const { data: threads, isLoading, error, refetch } = useTamboThreadList();
 
     const {
@@ -87,6 +151,54 @@ const ThreadHistory = React.forwardRef<HTMLDivElement, ThreadHistoryProps>(
       updateThreadName,
       generateThreadName,
     } = useTamboThread();
+
+    const clearAllConversations = React.useCallback(async () => {
+      const items = threads?.items ?? [];
+      const ids = items.map((t) => t.id);
+      if (ids.length === 0) return;
+      setHiddenThreadIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.add(id));
+        try {
+          if (typeof window !== "undefined") {
+            window.localStorage.setItem(
+              HIDDEN_THREAD_IDS_KEY,
+              JSON.stringify([...next]),
+            );
+          }
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      await startNewThread();
+      await refetch();
+    }, [threads?.items, startNewThread, refetch]);
+
+    const deleteThread = React.useCallback(
+      async (threadId: string) => {
+        setHiddenThreadIds((prev) => {
+          const next = new Set(prev);
+          next.add(threadId);
+          try {
+            if (typeof window !== "undefined") {
+              window.localStorage.setItem(
+                HIDDEN_THREAD_IDS_KEY,
+                JSON.stringify([...next]),
+              );
+            }
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        if (currentThread?.id === threadId) {
+          await startNewThread();
+          await refetch();
+        }
+      },
+      [currentThread?.id, startNewThread, refetch],
+    );
 
     // Update CSS variable when sidebar collapses/expands
     React.useEffect(() => {
@@ -103,6 +215,33 @@ const ThreadHistory = React.forwardRef<HTMLDivElement, ThreadHistoryProps>(
         setShouldFocusSearch(false);
       }
     }, [isCollapsed, shouldFocusSearch]);
+
+    // Auto-generate contextual thread name when thread has messages but no name
+    const generatedNameForRef = React.useRef<Set<string>>(new Set());
+    React.useEffect(() => {
+      if (
+        !currentThread?.id ||
+        !currentThread.messages?.length ||
+        currentThread.name?.trim()
+      )
+        return;
+      if (generatedNameForRef.current.has(currentThread.id)) return;
+      generatedNameForRef.current.add(currentThread.id);
+      generateThreadName(currentThread.id).then(
+        () => {
+          void refetch();
+        },
+        () => {
+          generatedNameForRef.current.delete(currentThread.id);
+        },
+      );
+    }, [
+      currentThread?.id,
+      currentThread?.messages?.length,
+      currentThread?.name,
+      generateThreadName,
+      refetch,
+    ]);
 
     const contextValue = React.useMemo(
       () => ({
@@ -121,6 +260,9 @@ const ThreadHistory = React.forwardRef<HTMLDivElement, ThreadHistoryProps>(
         position,
         updateThreadName,
         generateThreadName,
+        hiddenThreadIds,
+        clearAllConversations,
+        deleteThread,
       }),
       [
         threads,
@@ -136,6 +278,9 @@ const ThreadHistory = React.forwardRef<HTMLDivElement, ThreadHistoryProps>(
         position,
         updateThreadName,
         generateThreadName,
+        hiddenThreadIds,
+        clearAllConversations,
+        deleteThread,
       ],
     );
 
@@ -370,6 +515,8 @@ const ThreadHistoryList = React.forwardRef<
     updateThreadName,
     generateThreadName,
     refetch,
+    hiddenThreadIds,
+    deleteThread,
   } = useThreadHistoryContext();
 
   const [editingThread, setEditingThread] = React.useState<TamboThread | null>(
@@ -412,21 +559,19 @@ const ThreadHistoryList = React.forwardRef<
     }
   };
 
-  // Filter threads based on search query
+  // Filter threads: exclude hidden (cleared) and apply search
   const filteredThreads = useMemo(() => {
-    // While collapsed we do not need the list, avoid extra work.
     if (isCollapsed) return [];
-
     if (!threads?.items) return [];
 
     const query = searchQuery.toLowerCase();
     return threads.items.filter((thread: TamboThread) => {
+      if (hiddenThreadIds.has(thread.id)) return false;
       const nameMatches = thread.name?.toLowerCase().includes(query) ?? false;
       const idMatches = thread.id.toLowerCase().includes(query);
-
       return idMatches ? true : nameMatches;
     });
-  }, [isCollapsed, threads, searchQuery]);
+  }, [isCollapsed, threads, searchQuery, hiddenThreadIds]);
 
   const handleSwitchThread = async (threadId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
@@ -444,12 +589,11 @@ const ThreadHistoryList = React.forwardRef<
     setNewName(thread.name ?? "");
   };
 
-  const handleGenerateName = async (thread: TamboThread) => {
+  const handleDelete = async (thread: TamboThread) => {
     try {
-      await generateThreadName(thread.id);
-      await refetch();
+      await deleteThread(thread.id);
     } catch (error) {
-      console.error("Failed to generate name:", error);
+      console.error("Failed to delete thread:", error);
     }
   };
 
@@ -549,7 +693,7 @@ const ThreadHistoryList = React.forwardRef<
               ) : (
                 <>
                   <span className="font-medium line-clamp-1">
-                    {thread.name ?? `Thread ${thread.id.substring(0, 8)}`}
+                    {getThreadDisplayName(thread)}
                   </span>
                   <p className="text-xs text-muted-foreground truncate mt-1">
                     {new Date(thread.createdAt).toLocaleString(undefined, {
@@ -565,7 +709,7 @@ const ThreadHistoryList = React.forwardRef<
             <ThreadOptionsDropdown
               thread={thread}
               onRename={handleRename}
-              onGenerateName={handleGenerateName}
+              onDelete={handleDelete}
             />
           </div>
         ))}
@@ -592,29 +736,30 @@ const ThreadHistoryList = React.forwardRef<
 ThreadHistoryList.displayName = "ThreadHistory.List";
 
 /**
- * Subtle "Clear all conversations" action. Starts a new thread and refetches;
- * existing threads may remain in the list depending on backend.
+ * "Clear all conversations": hides current threads in this browser (persisted),
+ * starts a new thread, and refetches. List shows only the new thread afterward.
  */
 const ThreadHistoryClearAll = React.forwardRef<
   HTMLDivElement,
   React.HTMLAttributes<HTMLDivElement>
 >(({ className, ...props }, ref) => {
-  const { threads, startNewThread, refetch, isCollapsed } =
+  const { threads, hiddenThreadIds, clearAllConversations, isCollapsed } =
     useThreadHistoryContext();
   const [isClearing, setIsClearing] = React.useState(false);
 
-  const count = threads?.items?.length ?? 0;
-  if (count === 0 || isCollapsed) return null;
+  const visibleCount =
+    (threads?.items ?? []).filter((t) => !hiddenThreadIds.has(t.id)).length;
+  if (visibleCount === 0 || isCollapsed) return null;
 
   const handleClear = async (e: React.MouseEvent) => {
     e.preventDefault();
+    e.stopPropagation();
     if (isClearing) return;
     setIsClearing(true);
     try {
-      await startNewThread();
-      await refetch();
+      await clearAllConversations();
     } catch (err) {
-      console.error("Failed to start new thread:", err);
+      console.error("Failed to clear conversations:", err);
     } finally {
       setIsClearing(false);
     }
@@ -640,16 +785,16 @@ const ThreadHistoryClearAll = React.forwardRef<
 ThreadHistoryClearAll.displayName = "ThreadHistory.ClearAll";
 
 /**
- * Dropdown menu component for thread actions
+ * Dropdown menu component for thread actions (Rename, Delete)
  */
 const ThreadOptionsDropdown = ({
   thread,
   onRename,
-  onGenerateName,
+  onDelete,
 }: {
   thread: TamboThread;
   onRename: (thread: TamboThread) => void;
-  onGenerateName: (thread: TamboThread) => void;
+  onDelete: (thread: TamboThread) => void;
 }) => {
   return (
     <DropdownMenu.Root>
@@ -681,11 +826,11 @@ const ThreadOptionsDropdown = ({
             className="flex items-center gap-2 px-2 py-1.5 text-foreground hover:bg-backdrop rounded-sm cursor-pointer outline-none transition-colors"
             onClick={(e) => {
               e.stopPropagation();
-              onGenerateName(thread);
+              onDelete(thread);
             }}
           >
-            <Sparkles className="h-3 w-3" />
-            Generate Name
+            <Trash2 className="h-3 w-3" />
+            Delete
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>

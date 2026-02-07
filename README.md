@@ -84,7 +84,7 @@ src/
 
 - **Register components** in `src/lib/tambo.ts` (`components` array). Each needs a name, description, React component, and Zod `propsSchema`.
 - **Register tools** in `src/lib/tambo.ts` (`tools` array). Each needs name, description, function, `inputSchema`, and `outputSchema` (Zod).
-- The AI is guided via **Custom instructions** in the [Tambo dashboard](https://tambo.co/dashboard) (when to ask questions, call tools, render components).
+- The AI is guided via **Custom instructions** in the [Tambo dashboard](https://tambo.co/dashboard) (when to ask questions, call tools, render components). The first message in new conversations (e.g. the welcome line) is also controlled there—edit Custom instructions to change or remove it.
 
 ### Theming
 
